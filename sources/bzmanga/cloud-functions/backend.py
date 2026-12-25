@@ -273,7 +273,10 @@ def fetch_detail(comic_id):
         "page_count": 0,
         "views": "",
         "tags": tags,
-        "total_chapters": max(1, len(chapters)),
+        # 不要 max(1, ...)：上游 comic_chapters 对部分漫画返回空数组
+        # （例：yirenzhixiayirenzhixiayuanzhumanhua-michengzi 只有 chapters_tips 提示），
+        # 兜成 1 会让 App 凭空多出一个「第 1 话」，点进去必然 404。
+        "total_chapters": len(chapters),
         "author": clean_text(meta.get("og:novel:author") or ""),
         "description": clean_text(meta.get("description") or meta.get("og:description") or ""),
         "status": clean_text(meta.get("og:novel:status") or ""),
