@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "updated": "2026-12-25",
+  "comment": "MangaHost 源聚合目录。enabled=true 的源会被聚合器启动并出现在 /config。",
+  "autoScan": false,
+  "sources": [
+    {
+      "key": "bilibili",
+      "name": "哔哩哔哩漫画",
+      "language": "python",
+      "enabled": true,
+      "note": "实测 search/detail/chapter/page 全通过（付费章节 403 属上游限制）"
+    },
+    {
+      "key": "mangadex",
+      "name": "MangaDex",
+      "language": "python",
+      "enabled": true,
+      "note": "实测全链路通过"
+    },
+    {
+      "key": "qqcomic",
+      "name": "腾讯动漫",
+      "language": "python",
+      "enabled": true,
+      "note": "实测全链路通过"
+    },
+    {
+      "key": "bzmanga",
+      "name": "包子漫画",
+      "language": "python",
+      "enabled": true,
+      "note": "实测 search/detail/chapter 通过；图片 CDN 偶发超时（慢节点）"
+    },
+    {
+      "key": "kuaikan",
+      "name": "快看漫画",
+      "language": "python",
+      "enabled": false,
+      "note": "search/detail 通过，chapter 上游 403（需 Cookie/风控），暂不聚合"
+    },
+    {
+      "key": "jmcomic",
+      "name": "JMComic",
+      "language": "python",
+      "enabled": false,
+      "note": "search/detail 偶通，chapter 502（付费/域名风控），暂不聚合"
+    },
+    {
+      "key": "copymanga",
+      "name": "拷贝漫画",
+      "language": "python",
+      "enabled": false,
+      "note": "上游 api.copy2000.online TLS 断连（502），不可用"
+    },
+    {
+      "key": "ehentai",
+      "name": "E-Hentai",
+      "language": "python",
+      "enabled": false,
+      "note": "上游 e-hentai.org 超时，不可用"
+    }
+  ]
+}

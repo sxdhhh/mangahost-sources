@@ -1,0 +1,37 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        id: ver
+        run: |
+          v=$(cat VERSION | tr -d ' \r\n')
+          echo "name=$v" >> "$GITHUB_OUTPUT"
+          echo "版本：$v"
+      - name: Pack sources.zip
+        run: |
+          # 打包聚合器 + 所有子源（App 解压后直接当仓库目录用）
+          git archive --format=zip --prefix=sources/ -o sources.zip HEAD
+          ls -l sources.zip
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.name }}
+          name: mangahost-sources ${{ steps.ver.outputs.name }}
+          files: sources.zip
+          generate_release_notes: true
+          body: |
+            MangaHost 源聚合器 ${{ steps.ver.outputs.name }}
+
+            子源清单见 catalog.json；`sources.zip` 解压即用。
