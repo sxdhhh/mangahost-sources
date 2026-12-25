@@ -43,8 +43,8 @@
       "key": "jmcomic",
       "name": "JMComic",
       "language": "python",
-      "enabled": false,
-      "note": "search/detail 偶通，chapter 502（付费/域名风控），暂不聚合"
+      "enabled": true,
+      "note": "已实测全链路通：首次请求会自动更新 jmcomic 域名表（约 6s），随后 search/detail/chapter/page 均 200"
     },
     {
       "key": "copymanga",

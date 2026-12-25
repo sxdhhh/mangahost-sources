@@ -36,8 +36,8 @@
 | mangadex | MangaDex | ✅ 启用 | 全链路通过 |
 | qqcomic | 腾讯动漫 | ✅ 启用 | 全链路通过 |
 | bzmanga | 包子漫画 | ✅ 启用 | search/detail/chapter 通过（图片 CDN 偶发超时） |
-| kuaikan | 快看漫画 | ⛔ 禁用 | chapter 上游 403（需 Cookie/风控） |
-| jmcomic | JMComic | ⛔ 禁用 | chapter 上游 502（付费/域名风控） |
+| kuaikan | 快看漫画 | ⛔ 禁用 | 投稿目标暂未接入 |
+| jmcomic | JMComic | ✅ 启用 | 全链路通过（首次请求会自动更新 jmcomic 域名表，约 6s） |
 | copymanga | 拷贝漫画 | ⛔ 禁用 | 上游 TLS 断连 502 |
 | ehentai | E-Hentai | ⛔ 禁用 | 上游超时 |
 
