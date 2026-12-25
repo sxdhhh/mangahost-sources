@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import quote, unquote, urlsplit
@@ -88,6 +89,24 @@ def scan_sources():
     return found
 
 
+def open_log(key):
+    """子源日志句柄。
+
+    原来直接 open(HERE/logs/<key>.log)：一旦这个目录是「别的 uid 建的残留」
+    （Android 上终端 root 跑过一次就会这样），open 抛 PermissionError，
+    整个 spawn 直接失败 → 所有子源起不来（日志：启动失败: [Errno 13] ... logs/bilibili.log）。
+    这里逐级降级：仓库 logs → 系统临时目录 → DEVNULL，绝不让日志拖死子源。
+    """
+    for base in (os.path.join(HERE, "logs"),
+                 os.path.join(tempfile.gettempdir(), "mangahost-agg-logs")):
+        try:
+            os.makedirs(base, exist_ok=True)
+            return open(os.path.join(base, key + ".log"), "a", encoding="utf-8")
+        except Exception:
+            continue
+    return subprocess.DEVNULL
+
+
 def spawn(key, directory, port):
     """启动一个子源（与 App 内置 Python 相同的启动方式）。"""
     boot = (
@@ -106,9 +125,8 @@ def spawn(key, directory, port):
         # <客户端实际看到的基址>/s/<key>/ —— 这样无论通过本机 / 局域网 / 隧道访问都正确。
         "PUBLIC_URL": "http://127.0.0.1:%d" % port,
     })
-    logf = open(os.path.join(HERE, "logs", key + ".log"), "a", encoding="utf-8") \
-        if os.path.isdir(os.path.join(HERE, "logs")) else subprocess.DEVNULL
-    p = subprocess.Popen([PY_EXE, "-c", boot], env=env, stdout=logf, stderr=logf)
+    p = subprocess.Popen([PY_EXE, "-c", boot], env=env,
+                         stdout=open_log(key), stderr=subprocess.STDOUT)
     return p
 
 
@@ -310,7 +328,10 @@ def proxy(key, rest):
 
 # --------------------------------------------------------------- 启动
 def boot():
-    os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
+    try:
+        os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
+    except Exception as e:
+        log("logs 目录不可用（%s），子源日志改用临时目录" % e)
     log("聚合器启动，sources=%s base_port=%d" % (SOURCES_DIR, BASE_PORT))
     start_all()
     with _state_lock:
