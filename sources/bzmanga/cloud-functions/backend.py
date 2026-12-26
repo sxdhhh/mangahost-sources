@@ -237,7 +237,10 @@ def fetch_chapters(comic_id):
     serial = 0
     for sec in data.get("data") or []:
         section = (sec.get("section") or "").strip()
-        for idx, pair in enumerate(sec.get("chapters") or [], start=1):
+        # 上游章节页 URL 是 <section>_<index>.html，index 从 0 起：
+        # 实测 /0_0.html = 第 1 话（标题「1.姐姐1」），/0_1.html = 第 2 话。
+        # 原来用 start=1，整体错位一话，最后一话拼出 0_830.html → 404（日志实锤）。
+        for idx, pair in enumerate(sec.get("chapters") or [], start=0):
             if not isinstance(pair, (list, tuple)) or not pair:
                 continue
             try:
@@ -304,7 +307,18 @@ def chapter_page_urls(comic_id, section, index):
                                            chapter_index(section, index))
     html = upstream_get(url, referer=UPSTREAM + "/comic/" + quote(comic_id, safe=""))
     urls = [u.replace("&amp;", "&") for u in CHAPTER_INDEX.findall(html)]
-    return [u for u in urls if "/scomic/" in u]
+    urls = [u for u in urls if "/scomic/" in u]
+    # 章节页会顺带带上别的漫画的图（实测 /0_829.html 只给了一张
+    # meishaonianbangjiashijian-aojianyixi2 的图，还只是「可能引起不适」占位图）。
+    # 图片路径里必带 comic_id，按它过滤，避免把别人的图当成这一话的内容。
+    # 优先挑本章的图；但**不能为此丢图**。
+    # 实测最新话 /0_829.html：整页只嵌一张 data-src，路径却挂在
+    # /scomic/meishaonianbangjiashijian-aojianyixi2/...（上游 CDN 目录串了），
+    # 而 alt 写的是「一人之下 - 789 互生 - 1」——就是这一话第 1 页。
+    # 网页版把它藏在「该图片有可能会引起不适」遮罩下，点 handleShowImg() 就能看。
+    # 所以这里只做「优先」不做「必要」：own 为空时回退全部，否则这一话会被误判无图。
+    own = [u for u in urls if ("/scomic/%s/" % comic_id) in u]
+    return own or urls
 
 
 def resolve_chapter(comic_id, chapter):
@@ -334,7 +348,8 @@ def chapter_images(comic_id, chapter_no):
     ch = resolve_chapter(cid, chapter_no)
     urls = _pages(cid, ch)
     if not urls:
-        raise ServiceError(502, "上游章节页没有返回图片")
+        # 上游只给占位页（实测最新话 /0_829.html 只有一张别的漫画的不适提示图）
+        raise ServiceError(502, "上游这一话没有可显示的图片（只返回占位/提示页）")
     api = public_url()
     return jsonify(
         title=ch["title"],

@@ -47,7 +47,7 @@ class Cache:
         try:
             with db: yield db
         finally: db.close()
-    def key(self,value): return os.environ.get("CACHE_NAMESPACE","kuaikan")+":"+hashlib.sha256(json.dumps(value,sort_keys=True,default=str).encode()).hexdigest()
+    def key(self,value): return os.environ.get("CACHE_NAMESPACE","copymanga")+":"+hashlib.sha256(json.dumps(value,sort_keys=True,default=str).encode()).hexdigest()
     def delete(self,key):
         with self.guard:
             item=self.items.pop(key,None)

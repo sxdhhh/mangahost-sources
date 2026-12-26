@@ -50,6 +50,15 @@ PY_EXE = os.environ.get("PY_EXE", sys.executable)
 _state = {}
 _state_lock = threading.Lock()
 
+# 启动门：boot() 把全部子源都探测完之后才置 done=True。
+#
+# 为什么必须有：Flask 一 app.run() 就开始接请求，而子源是 boot() 在后台线程里
+# 逐个 spawn + 等 /config 的（实测 5 个子源要 10 秒左右）。这期间 App 的
+# awaitReady("/") 看到 / 的 404 就当「已就绪」，接着读 /config 得到 {}，
+# MangaScreen 于是落到「还没有运行中的漫画源」且不再重试。
+# 有门之后：未就绪时 /config 会等到就绪（最多 40s），不再返回空表。
+_booting = {"done": False}
+
 
 def log(msg):
     print("[agg] " + msg, flush=True)
@@ -160,27 +169,37 @@ def start_all():
             if c["key"] not in known:
                 entries.append(dict(c, enabled=True))
 
+    # 先把端口和占位记录一次性排好，再并行启动：
+    # 原来是 for 循环里 spawn 一个就 wait_config 一个（串行），5 个子源要等
+    # 约 10 秒，这段时间 /config 是空的 → App 判「没有漫画源」。
+    # 并行之后是 max(单个源启动时间) ≈ 2~5 秒，而且有启动门兜底。
+    todo = []
     port = BASE_PORT
     for e in entries:
-        key, d = e["key"], e["dir"]
+        key = e["key"]
         rec = {"key": key, "name": e["name"], "port": port, "ok": False,
                "error": "", "config": None, "proc": None, "restarts": 0}
         with _state_lock:
             _state[key] = rec
+        todo.append((e, rec))
+        port += 1
+
+    def _start_one(e, rec):
+        key, d, p = e["key"], e["dir"], rec["port"]
         if not os.path.isdir(d):
             rec["error"] = "目录不存在: %s" % d
             log("%s 跳过（%s）" % (key, rec["error"]))
-            continue
+            return
         if not e.get("enabled", True):
             rec["error"] = "catalog 中 disabled"
-            continue
+            return
         try:
-            rec["proc"] = spawn(key, d, port)
+            rec["proc"] = spawn(key, d, p)
         except Exception as ex:
             rec["error"] = "启动失败: %s" % ex
             log("%s %s" % (key, rec["error"]))
-            continue
-        cfg = wait_config(port)
+            return
+        cfg = wait_config(p)
         if cfg is None:
             rec["error"] = "启动后 /config 未就绪（超时 %ss）" % PROBE_TIMEOUT
             log("%s 不可用：%s" % (key, rec["error"]))
@@ -192,11 +211,34 @@ def start_all():
         else:
             rec["ok"] = True
             rec["config"] = cfg
-            log("%s 就绪 @%d" % (key, port))
-        port += 1
+            log("%s 就绪 @%d" % (key, p))
+
+    threads = []
+    for e, rec in todo:
+        t = threading.Thread(target=_start_one, args=(e, rec), daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join(timeout=PROBE_TIMEOUT + 10)
 
 
 # --------------------------------------------------------------- 路由
+def _wait_boot(timeout=3.0):
+    """等启动门打开；返回 True 表示就绪。
+
+    最多等 timeout 秒（短）：App 侧 awaitReady 探 /config 只认 200，会自己循环。
+    等太久会把 Flask 的线程池占住（探针断开后服务端线程还在睡）。
+    """
+    if _booting["done"]:
+        return True
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _booting["done"]:
+            return True
+        time.sleep(0.2)
+    return _booting["done"]
+
+
 @app.get("/_status")
 def status():
     with _state_lock:
@@ -218,6 +260,7 @@ def _auth_reload():
 def reload_sources():
     if not _auth_reload():
         return jsonify(code=403, message="token 无效"), 403
+    _booting["done"] = False
     with _state_lock:
         for r in _state.values():
             p = r.get("proc")
@@ -227,12 +270,17 @@ def reload_sources():
                 except Exception:
                     pass
         _state.clear()
-    start_all()
+    try:
+        start_all()
+    finally:
+        _booting["done"] = True
     return status()
 
 
 @app.get("/health")
 def health():
+    if not _wait_boot():
+        return jsonify(status="booting", aggregator="mangahost-sources", ok=0, total=0), 503
     with _state_lock:
         ok = sum(1 for r in _state.values() if r["ok"])
         total = len(_state)
@@ -243,6 +291,9 @@ def health():
 @app.get("/config/")
 def config():
     """把所有子源 /config 合成一份：键名 <key>-<原名>，路径加 /s/<key> 前缀。"""
+    # 子源还没起完 → 等（不是回空表，空表会让 App 直接判「没有漫画源」）
+    if not _wait_boot():
+        return jsonify(code=503, message="聚合器正在启动子源"), 503
     base = public_base()
     out = {}
     with _state_lock:
@@ -333,7 +384,11 @@ def boot():
     except Exception as e:
         log("logs 目录不可用（%s），子源日志改用临时目录" % e)
     log("聚合器启动，sources=%s base_port=%d" % (SOURCES_DIR, BASE_PORT))
-    start_all()
+    try:
+        start_all()
+    finally:
+        # 无论成败都要开门，否则 /config 会一直等到超时
+        _booting["done"] = True
     with _state_lock:
         ok = [r["key"] for r in _state.values() if r["ok"]]
     log("可用子源：%s" % ", ".join(ok) if ok else "无")

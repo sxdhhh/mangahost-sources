@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-25",
+  "updated": "2026-12-26",
   "comment": "MangaHost 源聚合目录。enabled=true 的源会被聚合器启动并出现在 /config。",
   "autoScan": false,
   "sources": [
@@ -33,13 +33,6 @@
       "note": "实测 search/detail/chapter 通过；图片 CDN 偶发超时（慢节点）"
     },
     {
-      "key": "kuaikan",
-      "name": "快看漫画",
-      "language": "python",
-      "enabled": false,
-      "note": "search/detail 通过，chapter 上游 403（需 Cookie/风控），暂不聚合"
-    },
-    {
       "key": "jmcomic",
       "name": "JMComic",
       "language": "python",
@@ -50,15 +43,8 @@
       "key": "copymanga",
       "name": "拷贝漫画",
       "language": "python",
-      "enabled": false,
-      "note": "上游 api.copy2000.online TLS 断连（502），不可用"
-    },
-    {
-      "key": "ehentai",
-      "name": "E-Hentai",
-      "language": "python",
-      "enabled": false,
-      "note": "上游 e-hentai.org 超时，不可用"
+      "enabled": true,
+      "note": "2026-12-26 修复：发现接口 results.api 首项脏数据（t66y.com）导致全挂；现改为探测验证 + 候选回退，实测 search/detail/chapter/page 全部 200"
     }
   ]
 }
