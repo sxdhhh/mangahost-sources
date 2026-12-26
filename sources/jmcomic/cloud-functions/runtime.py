@@ -200,7 +200,13 @@ class Http:
         local.session.cookies.clear()
         kwargs.pop("timeout", None)
         kwargs.pop("stream", None)
-        response = local.session.request(method, url, stream=True, timeout=(min(3, budget()), min(4, budget())), **kwargs)
+        # 超时原来写死 (3, 4) 秒：阿里云到 JM 图床带宽慢，实测 30s 只收到 4KB，
+        # 4 秒必超时（日志：curl: (28) Operation timed out after 30001 ms with 4098 bytes received）。
+        # 改成可配置：IMG_CONNECT_TIMEOUT / IMG_READ_TIMEOUT，默认 10 / 60。
+        _ct = float(os.environ.get("IMG_CONNECT_TIMEOUT", "10"))
+        _rt = float(os.environ.get("IMG_READ_TIMEOUT", "60"))
+        response = local.session.request(method, url, stream=True,
+                                         timeout=(min(_ct, budget()), min(_rt, budget())), **kwargs)
         try:
             body = bytearray()
             limit = int(os.environ.get("MAX_DOWNLOAD_BYTES", 20*1024**2))

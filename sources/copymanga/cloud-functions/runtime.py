@@ -125,7 +125,11 @@ class Http:
     def request(self,method,url,**kwargs):
         if not hasattr(local,"session"): local.session=network.Session()
         local.session.cookies.clear(); kwargs.pop("timeout",None); kwargs.pop("stream",None)
-        response=local.session.request(method,url,stream=True,timeout=(min(3,budget()),min(4,budget())),**kwargs)
+        # 超时原来写死 (3, 4) 秒：阿里云到拷贝图床 RTT 高，实测 read timeout=3 必失败
+        # （日志：上游错误 502: 图片下载失败 HTTPSConnectionPool(host='sh.mangafunb.fun'): Read timed out. (read timeout=3)）。
+        # 改成可配置，默认 10 / 60。
+        _ct=float(os.environ.get("IMG_CONNECT_TIMEOUT","30")); _rt=float(os.environ.get("IMG_READ_TIMEOUT","120"))
+        response=local.session.request(method,url,stream=True,timeout=(min(_ct,budget()),min(_rt,budget())),**kwargs)
         try:
             body=bytearray(); limit=int(os.environ.get("MAX_DOWNLOAD_BYTES",20971520))
             for chunk in response.iter_content(65536):

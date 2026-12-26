@@ -42,6 +42,9 @@ SOURCES_DIR = os.path.join(HERE, "sources") if os.path.isdir(os.path.join(HERE, 
     else os.path.join(os.path.dirname(HERE), "sources")
 BASE_PORT = int(os.environ.get("AGG_BASE_PORT", "9400"))
 PROBE_TIMEOUT = float(os.environ.get("AGG_PROBE_TIMEOUT", "12"))
+# 聚合器→子源的读超时。原来是 40s：JM 图床在阿里云很慢（30s 只下 4KB），
+# 子源自己还在等上游，聚合器先超时就会把 502 "透传失败 Read timed out" 丢给客户端。
+PROXY_READ_TIMEOUT = float(os.environ.get("AGG_PROXY_READ_TIMEOUT", "90"))
 AGG_TOKEN = os.environ.get("AGG_TOKEN", "")
 CATALOG_PATH = os.environ.get("AGG_CATALOG", os.path.join(os.path.dirname(HERE), "catalog.json"))
 PY_EXE = os.environ.get("PY_EXE", sys.executable)
@@ -331,7 +334,7 @@ def _proxy(key, rest, stream=False):
         r = requests.request(request.method, url,
                              data=request.get_data() if request.method != "GET" else None,
                              headers={"Accept": request.headers.get("Accept", "*/*")},
-                             timeout=(6, 40), stream=stream)
+                             timeout=(6, PROXY_READ_TIMEOUT), stream=stream)
     except Exception as e:
         return jsonify(code=502, message="透传失败(%s): %s" % (key, e)), 502
 

@@ -12,11 +12,19 @@ from PIL import Image
 from runtime import create_app, ApiError, public_url, memoize, download, serve
 
 app = create_app(__name__)
+# 超时原来写死 4s：阿里云到 JM 域名 RTT 高，实测 4s 必超时（日志：
+# curl: (28) Operation timed out after 4000 milliseconds with 0 out of 2478 bytes received）。
+# 改成可配置，默认 15s。
+JM_TIMEOUT = float(os.environ.get("JM_TIMEOUT", "60"))
+# 阿里云到 JM 各域名 RTT 差异很大（实测 cdnbtd.net 完全不通、cdngwc.club 7.5s、
+# cdngwc.net 9.3s）。retry_times=0 时第一个域名超时就整条失败，
+# 改成可重试（默认 2），配合 JM_DOMAINS 指定可用域名顺序。
+JM_RETRY = int(os.environ.get("JM_RETRY", "2"))
 
 
 def client():
     options = {"client": {"impl": os.environ.get("JM_CLIENT", "api"),
-        "retry_times": 0, "postman": {"meta_data": {"timeout": 4}}}}
+        "retry_times": JM_RETRY, "postman": {"meta_data": {"timeout": JM_TIMEOUT}}}}
     if os.environ.get("JM_DOMAINS"):
         options["client"]["domain"] = os.environ["JM_DOMAINS"].split(",")[:3]
     cookie = request.headers.get("Cookie")

@@ -23,14 +23,24 @@
 #
 # 只用 Flask + requests，确保在 App 内置 Python 里可直接 `from backend import app` 启动。
 
+import io
 import os
 import re
+import struct
 import threading
 import time
 from urllib.parse import quote, unquote
 
 import requests
 from flask import Flask, Response, jsonify, request
+
+# 2026-12-26：正文图片要按 bandcomic 手表协议支持 ifLVGL/width/quality/ifPNG。
+# 原来直接返回上游字节（bzmanga 的 CDN 实际是 WebP，扩展名还叫 .jpg），
+# 手表固件解不了 WebP → 阅读页 "本页图片格式与当前手表不相容"（localImageInvalid）。
+try:
+    from PIL import Image
+except Exception:  # pragma: no cover
+    Image = None
 
 app = Flask(__name__)
 app.debug = False
@@ -151,6 +161,90 @@ def cover_url(comic_id):
 
 def upstream_cover(comic_id):
     return "%s/cover/%s.jpg" % (COVER_HOST, quote(comic_id, safe=""))
+
+
+def _truthy(name):
+    return request.args.get(name, "0").lower() in ("1", "true", "yes", "on")
+
+
+def _legacy_lvgl_major():
+    # 手表端 UA 形如 bandcomic/...：O65M 与 REDMI WATCH 5 用 LVGL v9，其余 v8
+    fields = request.headers.get("User-Agent", "").split("/")
+    product = fields[1].strip().upper() if len(fields) > 1 else ""
+    return 9 if product == "O65M" or product.startswith("REDMI WATCH 5") else 8
+
+
+def _to_lvgl(image, version=8):
+    """PIL Image → LVGL indexed-8 二进制（v8: 4 字节头 + 256*BGRA 调色板 + 索引，
+    v9: 12 字节头 + 调色板 + 索引）。与 bandcomic 手表 imageFile.js 的
+    isLvgl8Bin / isLvgl9Bin 校验口径一致：v8 头 cf=10、w/h ≤ 2047；v9 头 magic 0x19。"""
+    if image.mode == "RGBA":
+        bg = Image.new("RGB", image.size, (255, 255, 255))
+        bg.paste(image, mask=image.split()[-1])
+        image = bg
+    elif image.mode != "RGB":
+        image = image.convert("RGB")
+    indexed = image.quantize(colors=256)
+    w, h = indexed.size
+    if not (1 <= w <= 2047 and 1 <= h <= 2047):
+        raise ServiceError(413, "LVGL 宽高必须为 1–2047")
+    out = io.BytesIO()
+    if version == 9:
+        out.write(struct.pack("<BBHHHHH", 0x19, 10, 0, w, h, w, 0))
+    else:
+        out.write(struct.pack("<I", 10 | (w << 10) | (h << 21)))
+    pal = indexed.getpalette() or []
+    for i in range(256):
+        r, g, b = (pal[i * 3], pal[i * 3 + 1], pal[i * 3 + 2]) if i * 3 + 2 < len(pal) else (0, 0, 0)
+        out.write(bytes((b, g, r, 255)))
+    out.write(indexed.tobytes())
+    return out.getvalue()
+
+
+def render_page_image(data, filename_base="page"):
+    """正文图片统一出口：缩放 → LVGL / PNG / JPEG。
+
+    参数（bandcomic 协议）：width/w（默认 600，上限 2047）、quality/q（默认 50）、
+    ifLVGL + lvgl=8|9、ifPNG。不带任何参数时按原样返回（保持 App 大图预览质量）。
+    """
+    wants_lvgl = _truthy("ifLVGL")
+    wants_png = _truthy("ifPNG")
+    raw_width = request.args.get("width") or request.args.get("w")
+    raw_quality = request.args.get("quality") or request.args.get("q")
+    if not (wants_lvgl or wants_png or raw_width or raw_quality):
+        return Response(data, mimetype=sniff_image_type(data), headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL})
+    if Image is None:
+        raise ServiceError(500, "服务端缺少 Pillow，无法按参数缩放")
+    width = int(raw_width) if (raw_width and raw_width.isdecimal()) else 600
+    quality = int(raw_quality) if (raw_quality and raw_quality.isdecimal()) else 50
+    width = max(1, min(2047, width))
+    quality = max(1, min(100, quality))
+    raw_lvgl = request.args.get("lvgl")
+    if raw_lvgl is None:
+        lvgl_major = _legacy_lvgl_major()
+    elif raw_lvgl in ("8", "9"):
+        lvgl_major = int(raw_lvgl)
+    else:
+        raise ServiceError(400, "lvgl 必须为 8 或 9")
+    with Image.open(io.BytesIO(data)) as im:
+        ow, oh = im.size
+        cap = 2047 if wants_lvgl else 2047
+        ratio = min(1, width / float(ow), cap / float(oh))
+        if ratio < 1:
+            im = im.resize((max(1, int(ow * ratio)), max(1, int(oh * ratio))), Image.Resampling.LANCZOS)
+        if wants_lvgl:
+            body = _to_lvgl(im, lvgl_major)
+            return Response(body, mimetype="application/octet-stream",
+                            headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL,
+                                     "Content-Type": "application/octet-stream"})
+        buf = io.BytesIO()
+        if wants_png:
+            im.convert("RGB").save(buf, "PNG", compress_level=9)
+            return Response(buf.getvalue(), mimetype="image/png",
+                            headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL})
+        im.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
+        return Response(buf.getvalue(), mimetype="image/jpeg",
+                        headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL})
 
 
 def sniff_image_type(data, url=""):
@@ -375,8 +469,9 @@ def chapter_page_image(comic_id, chapter_no, page):
                         referer="%s/comic/chapter/%s/%s.html" % (
                             UPSTREAM, quote(cid, safe=""), chapter_index(ch["section"], ch["index"])),
                         binary=True)
-    return Response(data, mimetype=sniff_image_type(data, url),
-                    headers={"Cache-Control": "public, max-age=%d" % CACHE_TTL})
+    # 走统一图片出口：手表带 ifLVGL 时要 LVGL 二进制（否则 WebP 直接返给手表会
+    # 报 "图片格式与当前手表不相容"）；App 不带参数则原样返回大图。
+    return render_page_image(data)
 
 
 # ------------------------------------------------------------------ cover
