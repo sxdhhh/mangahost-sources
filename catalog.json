@@ -30,7 +30,7 @@
       "name": "包子漫画",
       "language": "python",
       "enabled": true,
-      "note": "实测 search/detail/chapter 通过；图片 CDN 偶发超时（慢节点）"
+      "note": "2026-12-28 图片 CDN 自动发现：s*.bzcdn.net TLS 断连 → 自动切 static-tw.baozimh.com" 
     },
     {
       "key": "jmcomic",
