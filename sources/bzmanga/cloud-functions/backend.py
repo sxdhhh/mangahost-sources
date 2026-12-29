@@ -120,8 +120,10 @@ def upstream_get(url, params=None, referer=None, binary=False):
     if referer:
         headers["Referer"] = referer
     try:
-        r = _session.get(url, params=params, headers=headers,
-                         timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
+        # 2026-12-29：新站有 gatekeeper，403 challenge_required 时自动解 PoW 重试
+        base = "%s://%s" % (url.split("://")[0], url.split("://")[1].split("/")[0])
+        path = url[len(base):] or "/"
+        r = _gk_get(base, path, params=params, headers=headers)
         if r.status_code != 200:
             raise ServiceError(502 if r.status_code >= 500 else r.status_code,
                                "上游 %s: %s" % (r.status_code, url),
@@ -143,25 +145,26 @@ def upstream_get(url, params=None, referer=None, binary=False):
 #   - 图片：用真实图片 URL 逐个候选主机替换 host 探，第一个 200 且魔数是图片的用。
 # 结果缓存 RESOLVE_TTL（默认 6h）。环境变量可强制覆盖：BZM_HOST / BZM_IMG_HOST。
 SITE_CANDIDATES = [
+    "https://cn.cnbzmg.com",
+    "https://cn.bzmgcn.com",
     "https://cn.bzmanga.com",
     "https://www.bzmanga.com",
     "https://www.baozimh.com",
     "https://cn.baozimh.com",
     "https://www.bzmgcn.com",
-    "https://cn.bzmgcn.com",
     "https://tw.baozimh.com",
     "https://bzmanga.com",
     "https://bzmgcn.com",
 ]
 IMG_HOST_CANDIDATES = [
     "https://static-tw.baozimh.com",
+    "https://static-tw.bzmgcn.com",
     "https://s1.bzcdn.net",
     "https://s2.bzcdn.net",
     "https://s3.bzcdn.net",
     "https://s4.bzcdn.net",
     "https://s5.bzcdn.net",
     "https://static.bzmgcn.com",
-    "https://static-tw.bzmgcn.com",
 ]
 COVER_HOST_FALLBACKS = [
     "https://static-tw.baozimh.com",
@@ -206,6 +209,89 @@ def _save_resolve_cache():
         pass
 
 
+# ------------------------------------------------------ gatekeeper PoW 挑战（2026-12-29）
+#
+# 新站（cn.cnbzmg.com / cn.bzmgcn.com）全站挂了 gatekeeper：
+#   403 {"challenge_url":"/__gatekeeper_challenge/start?return=...","error":"challenge_required"}
+# 挑战页内联脚本给出 challengeId / ticket / difficultyBits，worker.js 的算法是：
+#   sha256("gatekeeper-pow-v1:" + challengeId + ":" + nonce) 的前 difficultyBits 位为 0
+# 把 nonce POST 到 /__gatekeeper_challenge/verify 就拿到 __Host-gk_clearance_* cookie。
+# 实测（difficultyBits=16）平均 6 万次哈希，Python 约 0.1s，完全可接受。
+# 注意：clearance cookie 是 __Host- 前缀，按 host 隔离 → 每个站点一个 Session。
+_gk_sessions = {}
+_gk_lock = threading.Lock()
+
+
+def _gk_leading_zero_bits(data):
+    n = 0
+    for x in data:
+        if x == 0:
+            n += 8
+            continue
+        for bit in range(7, -1, -1):
+            if (x >> bit) & 1 == 0:
+                n += 1
+            else:
+                return n
+        return n
+    return n
+
+
+def _gk_session(base):
+    with _gk_lock:
+        s = _gk_sessions.get(base)
+        if s is None:
+            s = requests.Session()
+            s.headers.update({"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"})
+            _gk_sessions[base] = s
+        return s
+
+
+def _gk_solve(base, return_path="/"):
+    """解一次 gatekeeper PoW，成功返回 True（cookie 已写入该 host 的 Session）。"""
+    import hashlib
+    from urllib.parse import quote
+    s = _gk_session(base)
+    url = "%s/__gatekeeper_challenge/start?return=%s" % (base, quote(return_path, safe=""))
+    try:
+        r = s.get(url, timeout=15)
+    except Exception:
+        return False
+    if r.status_code != 200:
+        return False
+    m = re.search(r'challengeId:"([^"]+)".*?ticket:"([^"]+)".*?difficultyBits:(\d+)', r.text, re.S)
+    if not m:
+        return False
+    cid, ticket, bits = m.group(1), m.group(2), int(m.group(3))
+    prefix = "gatekeeper-pow-v1:" + cid + ":"
+    nonce = 0
+    while nonce < 5_000_000:
+        h = hashlib.sha256((prefix + str(nonce)).encode()).digest()
+        if _gk_leading_zero_bits(h) >= bits:
+            break
+        nonce += 1
+    else:
+        return False
+    try:
+        r2 = s.post(base + "/__gatekeeper_challenge/verify",
+                    json={"challenge_id": cid, "ticket": ticket, "nonce": str(nonce)},
+                    headers={"Origin": base, "Referer": url}, timeout=15)
+    except Exception:
+        return False
+    return r2.status_code == 200 and "passed" in r2.text
+
+
+def _gk_get(base, path, params=None, headers=None, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)):
+    """带 gatekeeper 自愈的 GET：403 challenge_required → 解挑战 → 重试一次。"""
+    s = _gk_session(base)
+    url = path if path.startswith("http") else base + path
+    r = s.get(url, params=params, headers=headers or {}, timeout=timeout)
+    if r.status_code == 403 and "challenge_required" in r.text[:200]:
+        if _gk_solve(base, path if not path.startswith("http") else "/"):
+            r = s.get(url, params=params, headers=headers or {}, timeout=timeout)
+    return r
+
+
 def _probe_head(url, timeout=8, referer=None):
     """取 URL 前 32 字节；不可用返回 None。"""
     headers = {"User-Agent": UA}
@@ -224,11 +310,10 @@ def _probe_head(url, timeout=8, referer=None):
 
 
 def _site_ok(base):
-    """站点可用 = /squery/search_comic 返回 200 且像 JSON。"""
+    """站点可用 = /squery/search_comic 返回 200 且像 JSON（自动过 gatekeeper）。"""
     try:
-        r = _session.get(base + "/squery/search_comic",
-                         params={"q": "x"}, timeout=8,
-                         headers={"Referer": base + "/search?q=x"})
+        r = _gk_get(base, "/squery/search_comic", params={"q": "x"},
+                    headers={"Referer": base + "/search?q=x"}, timeout=(6, 12))
         if r.status_code != 200:
             return False
         return '"data"' in r.text[:200]
