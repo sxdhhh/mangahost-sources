@@ -192,11 +192,23 @@ local = threading.local()
 cold = threading.BoundedSemaphore(int(os.environ.get("IMAGE_CONCURRENCY", "1")))
 
 
+# 2026-12-30：Cloudflare 按 User-Agent 拦 python-requests（实测 UA=python-requests/2.32.3
+# → 403 "Attention Required! | Cloudflare"，换浏览器 UA → 200）。requests 默认 UA
+# 是 python-requests/2.x，所以所有图片请求全部 403。这里统一换成浏览器 UA。
+CBL_UA = os.environ.get(
+    "JM_HTTP_UA",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+)
+
+
 class Http:
     RequestException = network.RequestException
     def request(self, method, url, **kwargs):
         if not hasattr(local, "session"):
-            local.session = network.Session()
+            session = network.Session()
+            session.headers.update({"User-Agent": CBL_UA})
+            local.session = session
         local.session.cookies.clear()
         kwargs.pop("timeout", None)
         kwargs.pop("stream", None)

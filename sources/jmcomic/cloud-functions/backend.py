@@ -111,10 +111,20 @@ def stable_cover(item_id,filename):
     return cover(item_id)
 
 
+def _image_headers():
+    """图床请求头：带上 jmcomic 客户端式的头，部分 CDN 会按 UA/Referer 校验。"""
+    try:
+        headers = dict(JmModuleConfig.APP_HEADERS_IMAGE)
+    except Exception:
+        headers = {}
+    return headers
+
+
 @app.get("/album/<int:item_id>/cover")
 def cover(item_id):
     domain = JmModuleConfig.DOMAIN_IMAGE_LIST[0]
-    return serve(["cover",item_id],lambda:download(f"https://{domain}/media/albums/{item_id}_3x4.jpg"),200)
+    url = f"https://{domain}/media/albums/{item_id}_3x4.jpg"
+    return serve(["cover",item_id], lambda: download(url, headers=_image_headers()), 200)
 
 
 @memoize(60)
