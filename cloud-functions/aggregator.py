@@ -41,7 +41,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES_DIR = os.path.join(HERE, "sources") if os.path.isdir(os.path.join(HERE, "sources")) \
     else os.path.join(os.path.dirname(HERE), "sources")
 BASE_PORT = int(os.environ.get("AGG_BASE_PORT", "9400"))
-PROBE_TIMEOUT = float(os.environ.get("AGG_PROBE_TIMEOUT", "12"))
+# 2026-12-31：默认 12s 太短。阿里云 1.8G 内存 + load 3.6 时，6 个子源并行 import
+# flask/jmcomic 要 15~30s，12s 全部超时 → 6 个源全灭、/config 空表、/s/<key> 全 502，
+# 而且没有任何重试机制（只有手动 /_reload 或重启）。改成 40s + 后台重试。
+PROBE_TIMEOUT = float(os.environ.get("AGG_PROBE_TIMEOUT", "40"))
+# 子源启动失败后多久重试（秒）；0 = 不重试
+RETRY_INTERVAL = float(os.environ.get("AGG_RETRY_INTERVAL", "60"))
+# 存活巡检间隔（秒）：已就绪的子源若进程死了也按这个周期重置。
+WATCH_INTERVAL = float(os.environ.get("AGG_WATCH_INTERVAL", "30"))
 # 聚合器→子源的读超时。原来是 40s：JM 图床在阿里云很慢（30s 只下 4KB），
 # 子源自己还在等上游，聚合器先超时就会把 502 "透传失败 Read timed out" 丢给客户端。
 PROXY_READ_TIMEOUT = float(os.environ.get("AGG_PROXY_READ_TIMEOUT", "90"))
@@ -181,48 +188,104 @@ def start_all():
     for e in entries:
         key = e["key"]
         rec = {"key": key, "name": e["name"], "port": port, "ok": False,
-               "error": "", "config": None, "proc": None, "restarts": 0}
+               "error": "", "config": None, "proc": None, "restarts": 0,
+               # 记住目录/开关：后台重试线程要靠这两个字段重启失败的子源
+               "dir": e["dir"], "enabled": e.get("enabled", True)}
         with _state_lock:
             _state[key] = rec
         todo.append((e, rec))
         port += 1
 
-    def _start_one(e, rec):
-        key, d, p = e["key"], e["dir"], rec["port"]
-        if not os.path.isdir(d):
-            rec["error"] = "目录不存在: %s" % d
-            log("%s 跳过（%s）" % (key, rec["error"]))
-            return
-        if not e.get("enabled", True):
-            rec["error"] = "catalog 中 disabled"
-            return
-        try:
-            rec["proc"] = spawn(key, d, p)
-        except Exception as ex:
-            rec["error"] = "启动失败: %s" % ex
-            log("%s %s" % (key, rec["error"]))
-            return
-        cfg = wait_config(p)
-        if cfg is None:
-            rec["error"] = "启动后 /config 未就绪（超时 %ss）" % PROBE_TIMEOUT
-            log("%s 不可用：%s" % (key, rec["error"]))
-            try:
-                rec["proc"].terminate()
-            except Exception:
-                pass
-            rec["proc"] = None
-        else:
-            rec["ok"] = True
-            rec["config"] = cfg
-            log("%s 就绪 @%d" % (key, p))
-
     threads = []
     for e, rec in todo:
-        t = threading.Thread(target=_start_one, args=(e, rec), daemon=True)
+        t = threading.Thread(target=_start_one, args=(rec,), daemon=True)
         t.start()
         threads.append(t)
     for t in threads:
         t.join(timeout=PROBE_TIMEOUT + 10)
+
+
+def _start_one(rec):
+    """启动（或重启）一个子源；结果写回 rec。供 start_all 与后台重试共用。"""
+    key, d, p = rec["key"], rec.get("dir"), rec["port"]
+    if not d or not os.path.isdir(d):
+        rec["error"] = "目录不存在: %s" % d
+        log("%s 跳过（%s）" % (key, rec["error"]))
+        return
+    if not rec.get("enabled", True):
+        rec["error"] = "catalog 中 disabled"
+        return
+    old = rec.get("proc")
+    if old is not None:
+        try:
+            old.terminate()
+            old.wait(timeout=5)
+        except Exception:
+            pass
+        rec["proc"] = None
+    try:
+        rec["proc"] = spawn(key, d, p)
+    except Exception as ex:
+        rec["error"] = "启动失败: %s" % ex
+        log("%s %s" % (key, rec["error"]))
+        return
+    cfg = wait_config(p)
+    if cfg is None:
+        rec["ok"] = False
+        rec["error"] = "启动后 /config 未就绪（超时 %ss）" % PROBE_TIMEOUT
+        log("%s 不可用：%s" % (key, rec["error"]))
+        try:
+            rec["proc"].terminate()
+        except Exception:
+            pass
+        rec["proc"] = None
+    else:
+        rec["ok"] = True
+        rec["config"] = cfg
+        rec["error"] = ""
+        log("%s 就绪 @%d" % (key, p))
+
+
+def _watchdog():
+    """后台自愈线程：失败的子源周期性重试；活着的子源进程死了也拉起来。
+
+    2026-12-31：阿里云 1.8G 内存、load 3.6 时，6 个子源并行启动 12s 都超时，
+    start_all 直接 terminate 掉就再无重试 → /config 空表、/s/<key> 永远 502，
+    只能人工 systemctl restart。有这条线程后最差等一个周期就自愈。
+    """
+    interval = RETRY_INTERVAL if RETRY_INTERVAL > 0 else WATCH_INTERVAL
+    if interval <= 0:
+        return
+    while True:
+        time.sleep(interval)
+        try:
+            with _state_lock:
+                recs = [dict(r) for r in _state.values()]
+            for snap in recs:
+                key = snap["key"]
+                with _state_lock:
+                    rec = _state.get(key)
+                if rec is None:
+                    continue
+                if not rec.get("enabled", True):
+                    continue
+                if rec.get("ok"):
+                    # 已就绪：只检查进程是否还活着（被 OOM killer 干掉等）
+                    proc = rec.get("proc")
+                    if proc is not None and proc.poll() is None:
+                        continue
+                    log("%s 进程已退出，重启" % key)
+                    rec["ok"] = False
+                    rec["error"] = "进程已退出，正在重启"
+                # 失败/宕了：重试
+                rec["restarts"] = rec.get("restarts", 0) + 1
+                if rec["restarts"] > int(os.environ.get("AGG_MAX_RESTARTS", "50")):
+                    continue
+                log("%s 重试启动（第 %d 次）" % (key, rec["restarts"]))
+                t = threading.Thread(target=_start_one, args=(rec,), daemon=True)
+                t.start()
+        except Exception as e:
+            log("watchdog 异常：%s" % e)
 
 
 # --------------------------------------------------------------- 路由
@@ -395,6 +458,9 @@ def boot():
     with _state_lock:
         ok = [r["key"] for r in _state.values() if r["ok"]]
     log("可用子源：%s" % ", ".join(ok) if ok else "无")
+    threading.Thread(target=_watchdog, daemon=True).start()
+    log("看门狗已启动：间隔 %ss，最多重试 %s 次" % (
+        RETRY_INTERVAL or WATCH_INTERVAL, os.environ.get("AGG_MAX_RESTARTS", "50")))
 
 
 if __name__ == "__main__":
